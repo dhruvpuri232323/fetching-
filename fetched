@@ -1,0 +1,702 @@
+import requests
+import pandas as pd
+import time
+import re
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin, urlparse
+import logging
+from typing import List, Dict, Tuple, Optional
+import os
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from collections import Counter
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+class ComprehensiveScreenerScraper:
+    def __init__(self, base_url: str = "https://www.screener.in", delay: float = 1.0):
+        """
+        Initialize the comprehensive scraper with base URL and delay between requests
+        
+        Args:
+            base_url: Base URL for screener.in
+            delay: Delay in seconds between requests to be respectful
+        """
+        self.base_url = base_url
+        self.delay = delay
+        self.session = self._create_session()
+        self.strategies_data = []
+        self.all_table_data = []
+        self.company_frequency = Counter()
+        self.strategy_company_mapping = {}
+        self.company_column_name = None
+        
+    def _create_session(self) -> requests.Session:
+        """Create a session with retry strategy and proper headers"""
+        session = requests.Session()
+        
+        # Set up retry strategy
+        retry_strategy = Retry(
+            total=3,
+            backoff_factor=1,
+            status_forcelist=[429, 500, 502, 503, 504],
+        )
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        
+        # Set headers to mimic a real browser (Yahoo browser-like)
+        session.headers.update({
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.5',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1'
+        })
+        
+        return session
+    
+    def _make_request(self, url: str, max_retries: int = 3) -> Optional[BeautifulSoup]:
+        """
+        Make HTTP request with error handling and rate limiting
+        
+        Args:
+            url: URL to fetch
+            max_retries: Maximum number of retry attempts
+            
+        Returns:
+            BeautifulSoup object or None if failed
+        """
+        for attempt in range(max_retries):
+            try:
+                logger.info(f"Fetching: {url} (Attempt {attempt + 1})")
+                response = self.session.get(url, timeout=30)
+                response.raise_for_status()
+                
+                # Rate limiting
+                time.sleep(self.delay)
+                
+                return BeautifulSoup(response.content, 'html.parser')
+                
+            except requests.RequestException as e:
+                logger.warning(f"Request failed for {url}: {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(2 ** attempt)  # Exponential backoff
+                    continue
+                else:
+                    logger.error(f"Failed to fetch {url} after {max_retries} attempts")
+                    return None
+    
+    def extract_strategy_links(self, max_pages: int = 50) -> List[Dict[str, str]]:
+        """
+        Extract all strategy links from screener.in pages
+        
+        Args:
+            max_pages: Maximum number of pages to scrape
+            
+        Returns:
+            List of dictionaries containing strategy information
+        """
+        strategies = []
+        
+        for page in range(1, max_pages + 1):
+            url = f"{self.base_url}/screens/?page={page}"
+            soup = self._make_request(url)
+            
+            if not soup:
+                logger.warning(f"Skipping page {page} due to request failure")
+                continue
+            
+            # Find all strategy links (they appear as links in the main content)
+            strategy_links = soup.find_all('a', href=re.compile(r'/screens/\d+/'))
+            
+            if not strategy_links:
+                logger.info(f"No more strategies found on page {page}")
+                break
+            
+            for link in strategy_links:
+                href = link.get('href')
+                if href:
+                    # Extract strategy name and description
+                    strategy_name = link.get_text(strip=True)
+                    
+                    # Get description from the next elements (if available)
+                    description = ""
+                    next_sibling = link.parent.find_next_sibling()
+                    if next_sibling:
+                        description = next_sibling.get_text(strip=True)
+                    
+                    full_url = urljoin(self.base_url, href)
+                    
+                    strategy_info = {
+                        'strategy_name': strategy_name,
+                        'description': description,
+                        'url': full_url,
+                        'page_found': page
+                    }
+                    
+                    # Avoid duplicates
+                    if not any(s['url'] == full_url for s in strategies):
+                        strategies.append(strategy_info)
+                        logger.info(f"Found strategy: {strategy_name}")
+        
+        logger.info(f"Total strategies found: {len(strategies)}")
+        return strategies
+    
+    def _identify_company_column(self, df: pd.DataFrame, strategy_name: str) -> Optional[str]:
+        """
+        Identify the column containing company names and ask user for confirmation
+        
+        Args:
+            df: DataFrame with strategy data
+            strategy_name: Name of the current strategy
+            
+        Returns:
+            Column name containing company names
+        """
+        if self.company_column_name:
+            # Use previously identified column if available
+            if self.company_column_name in df.columns:
+                return self.company_column_name
+        
+        print(f"\n🔍 Analyzing first strategy: '{strategy_name}'")
+        print(f"📋 Available columns: {list(df.columns)}")
+        
+        # Show sample data
+        print(f"\n📊 Sample data (first 5 rows):")
+        print(df.head().to_string())
+        
+        # Try to auto-detect company column
+        potential_columns = []
+        for col in df.columns:
+            col_lower = col.lower()
+            if any(keyword in col_lower for keyword in ['name', 'company', 'stock', 'symbol']):
+                potential_columns.append(col)
+        
+        suggested_column = potential_columns[0] if potential_columns else 'Name'
+        
+        if potential_columns:
+            print(f"\n🎯 Potential company name columns detected: {potential_columns}")
+            print(f"💡 Suggested column: '{suggested_column}'")
+            
+            # Show sample values from suggested column
+            print(f"\n📝 Sample company names from '{suggested_column}':")
+            if suggested_column in df.columns:
+                sample_companies = df[suggested_column].dropna().head(10).tolist()
+                for i, company in enumerate(sample_companies, 1):
+                    print(f"   {i}. {company}")
+        
+        # Ask user for confirmation
+        while True:
+            user_input = input(f"\nWhich column contains company names? Press Enter for '{suggested_column}': ").strip()
+            
+            if not user_input:
+                column_name = suggested_column
+            else:
+                column_name = user_input
+            
+            if column_name in df.columns:
+                self.company_column_name = column_name
+                print(f"✅ Using column '{column_name}' for company names")
+                return column_name
+            else:
+                print(f"❌ Column '{column_name}' not found. Available columns: {list(df.columns)}")
+                continue
+    
+    def _clean_company_name(self, company_name: str) -> str:
+        """
+        Clean and normalize company names for better matching
+        
+        Args:
+            company_name: Raw company name
+            
+        Returns:
+            Cleaned company name
+        """
+        if pd.isna(company_name) or company_name == '':
+            return ''
+        
+        # Convert to string and strip
+        name = str(company_name).strip()
+        
+        # Remove common suffixes and prefixes for better matching
+        suffixes_to_remove = [
+            'Ltd.', 'Limited', 'Inc.', 'Corp.', 'Corporation', 
+            'Pvt.', 'Private', 'Public', 'Co.', 'Company',
+            'Industries', 'Enterprises', 'Group'
+        ]
+        
+        # Remove suffixes (case insensitive)
+        for suffix in suffixes_to_remove:
+            pattern = r'\b' + re.escape(suffix) + r'\b'
+            name = re.sub(pattern, '', name, flags=re.IGNORECASE)
+        
+        # Clean up extra spaces
+        name = re.sub(r'\s+', ' ', name).strip()
+        
+        return name
+    
+    def extract_table_data(self, url: str, strategy_name: str, is_first_strategy: bool = False) -> Optional[pd.DataFrame]:
+        """
+        Extract table data from a strategy page
+        
+        Args:
+            url: URL of the strategy page
+            strategy_name: Name of the strategy
+            is_first_strategy: Whether this is the first strategy (for company column identification)
+            
+        Returns:
+            DataFrame containing the table data or None if failed
+        """
+        soup = self._make_request(url)
+        if not soup:
+            return None
+        
+        # Find the main data table
+        table = soup.find('table')
+        if not table:
+            logger.warning(f"No table found for strategy: {strategy_name}")
+            return None
+        
+        try:
+            # Extract table headers
+            headers = []
+            header_row = table.find('tr')
+            if header_row:
+                for th in header_row.find_all(['th', 'td']):
+                    header_text = th.get_text(strip=True)
+                    if header_text:
+                        headers.append(header_text)
+            
+            # Extract table rows
+            rows = []
+            for tr in table.find_all('tr')[1:]:  # Skip header row
+                row_data = []
+                for td in tr.find_all(['td', 'th']):
+                    cell_text = td.get_text(strip=True)
+                    row_data.append(cell_text)
+                
+                if row_data:  # Only add non-empty rows
+                    rows.append(row_data)
+            
+            if not rows:
+                logger.warning(f"No data rows found for strategy: {strategy_name}")
+                return None
+            
+            # Create DataFrame
+            # Ensure all rows have the same number of columns as headers
+            max_cols = len(headers) if headers else max(len(row) for row in rows) if rows else 0
+            
+            # Pad headers if needed
+            while len(headers) < max_cols:
+                headers.append(f'Column_{len(headers) + 1}')
+            
+            # Pad rows if needed
+            for row in rows:
+                while len(row) < max_cols:
+                    row.append('')
+            
+            df = pd.DataFrame(rows, columns=headers)
+            
+            # Clean up the data
+            df = self._clean_dataframe(df)
+            
+            # For the first strategy, identify the company column
+            if is_first_strategy:
+                company_col = self._identify_company_column(df, strategy_name)
+                if not company_col:
+                    logger.warning("Company column not identified for frequency analysis")
+            
+            # Extract company names for frequency analysis
+            if self.company_column_name and self.company_column_name in df.columns:
+                companies = df[self.company_column_name].dropna().tolist()
+                
+                # Clean company names and update frequency counter
+                cleaned_companies = []
+                for company in companies:
+                    cleaned_name = self._clean_company_name(company)
+                    if cleaned_name:
+                        cleaned_companies.append(cleaned_name)
+                        self.company_frequency[cleaned_name] += 1
+                
+                # Store strategy-company mapping
+                self.strategy_company_mapping[strategy_name] = {
+                    'companies': cleaned_companies,
+                    'count': len(cleaned_companies),
+                    'url': url
+                }
+                
+                logger.info(f"Found {len(cleaned_companies)} companies for frequency analysis in {strategy_name}")
+            
+            logger.info(f"Extracted {len(df)} rows for strategy: {strategy_name}")
+            return df
+            
+        except Exception as e:
+            logger.error(f"Error extracting table data for {strategy_name}: {e}")
+            return None
+    
+    def _clean_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Clean the extracted DataFrame
+        
+        Args:
+            df: Raw DataFrame
+            
+        Returns:
+            Cleaned DataFrame
+        """
+        # Remove empty rows and columns
+        df = df.dropna(how='all').loc[:, df.any()]
+        
+        # Clean column names
+        df.columns = [col.strip() for col in df.columns]
+        
+        # Clean data values
+        for col in df.columns:
+            if df[col].dtype == 'object':
+                df[col] = df[col].astype(str).str.strip()
+                # Replace empty strings with NaN
+                df[col] = df[col].replace('', pd.NA)
+        
+        return df
+    
+    def scrape_all_strategies(self, max_pages: int = 50) -> Tuple[List[Dict], Dict[str, pd.DataFrame]]:
+        """
+        Main method to scrape all strategies and their data
+        
+        Args:
+            max_pages: Maximum number of pages to scrape
+            
+        Returns:
+            Tuple of (strategy_links, strategy_dataframes)
+        """
+        logger.info("Starting comprehensive scraping of screener.in")
+        
+        # Step 1: Extract all strategy links
+        strategies = self.extract_strategy_links(max_pages)
+        self.strategies_data = strategies
+        
+        # Step 2: Extract table data for each strategy
+        strategy_dataframes = {}
+        first_strategy = True
+        
+        for i, strategy in enumerate(strategies, 1):
+            logger.info(f"Processing strategy {i}/{len(strategies)}: {strategy['strategy_name']}")
+            
+            df = self.extract_table_data(strategy['url'], strategy['strategy_name'], first_strategy)
+            if df is not None and not df.empty:
+                strategy_dataframes[strategy['strategy_name']] = df
+                
+                # Add strategy name to the dataframe for combined data
+                df_copy = df.copy()
+                df_copy['Strategy'] = strategy['strategy_name']
+                self.all_table_data.append(df_copy)
+                
+                first_strategy = False
+            
+            # Progress indicator
+            if i % 10 == 0:
+                logger.info(f"Processed {i}/{len(strategies)} strategies")
+        
+        logger.info(f"Successfully extracted data from {len(strategy_dataframes)} strategies")
+        return strategies, strategy_dataframes
+    
+    def _generate_frequency_analysis(self) -> Dict:
+        """
+        Generate comprehensive frequency analysis report
+        
+        Returns:
+            Dictionary containing analysis results
+        """
+        if not self.company_frequency:
+            return {"error": "No company data found for frequency analysis"}
+        
+        # Basic statistics
+        total_companies = len(self.company_frequency)
+        total_occurrences = sum(self.company_frequency.values())
+        
+        # Most frequent companies
+        most_frequent = self.company_frequency.most_common(100)  # Top 100
+        
+        # Companies appearing in multiple strategies
+        multi_strategy_companies = [(company, count) for company, count in most_frequent if count > 1]
+        
+        # Strategy statistics
+        strategies_with_data = len(self.strategy_company_mapping)
+        avg_companies_per_strategy = total_occurrences / strategies_with_data if strategies_with_data > 0 else 0
+        
+        # Generate frequency distribution
+        frequency_dist = Counter(self.company_frequency.values())
+        
+        analysis_results = {
+            'summary': {
+                'total_unique_companies': total_companies,
+                'total_company_occurrences': total_occurrences,
+                'strategies_processed': strategies_with_data,
+                'avg_companies_per_strategy': round(avg_companies_per_strategy, 2),
+                'companies_in_multiple_strategies': len(multi_strategy_companies)
+            },
+            'most_frequent_companies': most_frequent,
+            'multi_strategy_companies': multi_strategy_companies,
+            'frequency_distribution': dict(frequency_dist),
+            'strategy_company_mapping': self.strategy_company_mapping
+        }
+        
+        return analysis_results
+    
+    def _display_frequency_results(self, analysis_results: Dict):
+        """
+        Display frequency analysis results in a formatted way
+        
+        Args:
+            analysis_results: Analysis results dictionary
+        """
+        if 'error' in analysis_results:
+            print(f"❌ Frequency analysis failed: {analysis_results['error']}")
+            return
+        
+        print("\n" + "="*80)
+        print("🏢 COMPANY FREQUENCY ANALYSIS RESULTS")
+        print("="*80)
+        
+        # Summary
+        summary = analysis_results['summary']
+        print(f"\n📊 SUMMARY STATISTICS:")
+        print(f"   • Total unique companies: {summary['total_unique_companies']:,}")
+        print(f"   • Total company occurrences: {summary['total_company_occurrences']:,}")
+        print(f"   • Strategies processed: {summary['strategies_processed']}")
+        print(f"   • Average companies per strategy: {summary['avg_companies_per_strategy']}")
+        print(f"   • Companies in multiple strategies: {summary['companies_in_multiple_strategies']}")
+        
+        # Top 20 Most Frequent Companies
+        print(f"\n🏆 TOP 20 MOST FREQUENT COMPANIES:")
+        print(f"{'Rank':<5} {'Company Name':<40} {'Frequency':<10}")
+        print("-" * 60)
+        for i, (company, freq) in enumerate(analysis_results['most_frequent_companies'][:20], 1):
+            print(f"{i:<5} {company:<40} {freq:<10}")
+        
+        # Multi-Strategy Companies
+        multi_strategy = analysis_results['multi_strategy_companies'][:15]
+        if multi_strategy:
+            print(f"\n🔄 TOP 15 COMPANIES IN MULTIPLE STRATEGIES:")
+            print(f"{'Rank':<5} {'Company Name':<40} {'Strategies':<10}")
+            print("-" * 60)
+            for i, (company, count) in enumerate(multi_strategy, 1):
+                print(f"{i:<5} {company:<40} {count:<10}")
+        
+        # Frequency Distribution Summary
+        freq_dist = analysis_results['frequency_distribution']
+        print(f"\n📈 FREQUENCY DISTRIBUTION:")
+        print(f"   • Companies appearing once: {freq_dist.get(1, 0)}")
+        print(f"   • Companies appearing 2-5 times: {sum(freq_dist.get(i, 0) for i in range(2, 6))}")
+        print(f"   • Companies appearing 6-10 times: {sum(freq_dist.get(i, 0) for i in range(6, 11))}")
+        print(f"   • Companies appearing >10 times: {sum(count for freq, count in freq_dist.items() if freq > 10)}")
+    
+    def save_frequency_analysis(self, filename: str, analysis_results: Dict):
+        """
+        Save frequency analysis results to Excel file
+        
+        Args:
+            filename: Output filename
+            analysis_results: Analysis results dictionary
+        """
+        if 'error' in analysis_results:
+            logger.error(f"Cannot save frequency analysis: {analysis_results['error']}")
+            return
+        
+        if not filename.endswith('.xlsx'):
+            filename += '.xlsx'
+        
+        with pd.ExcelWriter(filename, engine='openpyxl') as writer:
+            # Sheet 1: Summary
+            summary_data = []
+            for key, value in analysis_results['summary'].items():
+                summary_data.append({'Metric': key.replace('_', ' ').title(), 'Value': value})
+            
+            summary_df = pd.DataFrame(summary_data)
+            summary_df.to_excel(writer, sheet_name='Analysis_Summary', index=False)
+            
+            # Sheet 2: Most Frequent Companies (Top 100)
+            frequent_df = pd.DataFrame(
+                analysis_results['most_frequent_companies'], 
+                columns=['Company_Name', 'Frequency']
+            )
+            frequent_df['Rank'] = range(1, len(frequent_df) + 1)
+            frequent_df = frequent_df[['Rank', 'Company_Name', 'Frequency']]
+            frequent_df.to_excel(writer, sheet_name='Most_Frequent_Companies', index=False)
+            
+            # Sheet 3: Multi-Strategy Companies
+            multi_strategy_df = pd.DataFrame(
+                analysis_results['multi_strategy_companies'], 
+                columns=['Company_Name', 'Strategy_Count']
+            )
+            if not multi_strategy_df.empty:
+                multi_strategy_df['Rank'] = range(1, len(multi_strategy_df) + 1)
+                multi_strategy_df = multi_strategy_df[['Rank', 'Company_Name', 'Strategy_Count']]
+            multi_strategy_df.to_excel(writer, sheet_name='Multi_Strategy_Companies', index=False)
+            
+            # Sheet 4: Frequency Distribution
+            freq_dist_data = []
+            for freq, count in sorted(analysis_results['frequency_distribution'].items()):
+                freq_dist_data.append({
+                    'Frequency': freq, 
+                    'Number_of_Companies': count,
+                    'Percentage': round(count / analysis_results['summary']['total_unique_companies'] * 100, 2)
+                })
+            
+            freq_dist_df = pd.DataFrame(freq_dist_data)
+            freq_dist_df.to_excel(writer, sheet_name='Frequency_Distribution', index=False)
+            
+            # Sheet 5: Strategy Details
+            strategy_details = []
+            for strategy, details in analysis_results['strategy_company_mapping'].items():
+                strategy_details.append({
+                    'Strategy_Name': strategy,
+                    'Company_Count': details['count'],
+                    'URL': details['url']
+                })
+            
+            strategy_df = pd.DataFrame(strategy_details)
+            if not strategy_df.empty:
+                strategy_df = strategy_df.sort_values('Company_Count', ascending=False)
+                strategy_df['Rank'] = range(1, len(strategy_df) + 1)
+                strategy_df = strategy_df[['Rank', 'Strategy_Name', 'Company_Count', 'URL']]
+            strategy_df.to_excel(writer, sheet_name='Strategy_Details', index=False)
+        
+        logger.info(f"Frequency analysis results saved to {filename}")
+    
+    def save_to_excel(self, individual_file_name: str, combined_file_name: str, frequency_file_name: str):
+        """
+        Save scraped data to Excel files
+        
+        Args:
+            individual_file_name: Name for file with individual strategy sheets
+            combined_file_name: Name for file with combined data
+            frequency_file_name: Name for file with frequency analysis
+        """
+        if not self.strategies_data:
+            logger.error("No data to save. Run scrape_all_strategies first.")
+            return
+        
+        # Get strategy dataframes (they should already be available)
+        strategies, strategy_dataframes = self.strategies_data, {}
+        
+        # Rebuild strategy dataframes from all_table_data
+        for data in self.all_table_data:
+            strategy_name = data['Strategy'].iloc[0]
+            df_without_strategy = data.drop('Strategy', axis=1)
+            strategy_dataframes[strategy_name] = df_without_strategy
+        
+        # File 1: Individual sheets for each strategy
+        logger.info(f"Creating {individual_file_name}...")
+        
+        with pd.ExcelWriter(individual_file_name, engine='openpyxl') as writer:
+            # Create a summary sheet with all strategy links
+            links_df = pd.DataFrame(self.strategies_data)
+            links_df.to_excel(writer, sheet_name='Strategy_Links', index=False)
+            
+            # Create individual sheets for each strategy
+            for strategy_name, df in strategy_dataframes.items():
+                # Clean sheet name (Excel sheet names have limitations)
+                sheet_name = re.sub(r'[^\w\s-]', '', strategy_name)[:31]  # Max 31 chars
+                df.to_excel(writer, sheet_name=sheet_name, index=False)
+        
+        logger.info(f"Saved individual strategy data to {individual_file_name}")
+        
+        # File 2: Combined data with strategy names
+        if self.all_table_data:
+            logger.info(f"Creating {combined_file_name}...")
+            
+            # Combine all dataframes
+            combined_df = pd.concat(self.all_table_data, ignore_index=True, sort=False)
+            
+            with pd.ExcelWriter(combined_file_name, engine='openpyxl') as writer:
+                combined_df.to_excel(writer, sheet_name='All_Strategies_Combined', index=False)
+                
+                # Also add the strategy links sheet for reference
+                links_df = pd.DataFrame(self.strategies_data)
+                links_df.to_excel(writer, sheet_name='Strategy_Links', index=False)
+            
+            logger.info(f"Saved combined data to {combined_file_name}")
+        else:
+            logger.warning("No table data found to create combined file")
+        
+        # File 3: Frequency analysis
+        logger.info(f"Creating {frequency_file_name}...")
+        frequency_analysis = self._generate_frequency_analysis()
+        self.save_frequency_analysis(frequency_file_name, frequency_analysis)
+        
+        # Display frequency results
+        self._display_frequency_results(frequency_analysis)
+
+def main():
+    """Main function to run the comprehensive scraper"""
+    
+    print("=== Comprehensive Screener.in Web Scraping Tool ===")
+    print("\nThis tool will scrape all stock screening strategies from screener.in")
+    print("and create three Excel files:\n")
+    print("1. Individual sheets for each strategy")
+    print("2. Combined data with strategy names")
+    print("3. Company frequency analysis across all strategies\n")
+    
+    individual_file = input("Enter name for individual strategies file (e.g., 'screener_individual_strategies.xlsx'): ").strip()
+    if not individual_file.endswith('.xlsx'):
+        individual_file += '.xlsx'
+    
+    combined_file = input("Enter name for combined data file (e.g., 'screener_combined_data.xlsx'): ").strip()
+    if not combined_file.endswith('.xlsx'):
+        combined_file += '.xlsx'
+    
+    frequency_file = input("Enter name for company frequency analysis file (e.g., 'company_frequency_analysis.xlsx'): ").strip()
+    if not frequency_file.endswith('.xlsx'):
+        frequency_file += '.xlsx'
+    
+    print(f"\nFiles will be saved as:")
+    print(f"1. {individual_file}")
+    print(f"2. {combined_file}")
+    print(f"3. {frequency_file}")
+    
+    confirm = input("\nProceed with comprehensive scraping? (y/n): ").strip().lower()
+    if confirm != 'y':
+        print("Scraping cancelled.")
+        return
+    
+    # Initialize scraper
+    scraper = ComprehensiveScreenerScraper(delay=1.5)  # 1.5 second delay between requests
+    
+    try:
+        # Scrape all strategies
+        strategies, strategy_dfs = scraper.scrape_all_strategies(max_pages=50)
+        
+        # Save to Excel files (includes frequency analysis)
+        scraper.save_to_excel(individual_file, combined_file, frequency_file)
+        
+        print(f"\n✅ Comprehensive scraping completed successfully!")
+        print(f"📊 Total strategies found: {len(strategies)}")
+        print(f"📈 Strategies with data: {len(strategy_dfs)}")
+        print(f"📁 Files created:")
+        print(f"   • {individual_file}")
+        print(f"   • {combined_file}")
+        print(f"   • {frequency_file}")
+        
+        # Show final frequency statistics
+        if scraper.company_frequency:
+            print(f"\n🏢 Company Frequency Analysis:")
+            print(f"   • Total unique companies: {len(scraper.company_frequency):,}")
+            print(f"   • Total company occurrences: {sum(scraper.company_frequency.values()):,}")
+            print(f"   • Most frequent company: {scraper.company_frequency.most_common(1)[0][0]} ({scraper.company_frequency.most_common(1)[0][1]} times)")
+        
+    except KeyboardInterrupt:
+        logger.info("Scraping interrupted by user")
+        print("\n⚠️  Scraping interrupted by user")
+    except Exception as e:
+        logger.error(f"Scraping failed: {e}")
+        print(f"\n❌ Scraping failed: {e}")
+
+if __name__ == "__main__":
+    main()
